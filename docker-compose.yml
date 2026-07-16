@@ -1,0 +1,7 @@
+services:
+  trader-bot:
+    build: .
+    container_name: trader-bot
+    env_file:
+      - .env
+    restart: unless-stopped
