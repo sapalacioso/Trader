@@ -1,7 +1,18 @@
 services:
-  trader-bot:
+  bot_engine:
     build: .
-    container_name: trader-bot
+    command: python bot/main.py
+    volumes:
+      - ./:/app
+    env_file:
+      - .env
+    restart: unless-stopped
+
+  bot_reporter:
+    build: .
+    command: python bot/scheduler.py
+    volumes:
+      - ./:/app
     env_file:
       - .env
     restart: unless-stopped
