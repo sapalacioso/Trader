@@ -8,25 +8,21 @@ import pandas as pd
 
 class MeanReversionStrategy:
     """
-    Bollinger-style mean reversion around a 20-period SMA.
+    Bollinger-style mean reversion around a 50-period SMA.
 
-    SPY uses a 1.5σ band; QQQ uses a 1.8σ band. Entries fire when price
-    closes outside the band; exits fire when price crosses back to the SMA.
+    Both SPY and QQQ use a 3.0σ band (grid-search optimum). Entries fire when
+    price closes outside the band; exits fire when price crosses back to the SMA.
     """
 
-    PERIOD: int = 20
+    PERIOD: int = 50
     THRESHOLDS: dict[str, float] = {
-        "SPY": 1.5,
-        "QQQ": 1.8,
+        "SPY": 3.0,
+        "QQQ": 3.0,
     }
 
     def generate_signals(self, df: pd.DataFrame, symbol: str) -> str:
         """
         Evaluate the latest completed candle and return an actionable signal.
-
-        Indicators are computed with vectorized pandas operations. Position
-        state is replayed through history so EXIT_* depends on the active
-        side; the emitted signal is taken from ``df.iloc[-1]``.
 
         Args:
             df: OHLCV dataframe with at least ``close`` (case-insensitive).
@@ -35,17 +31,27 @@ class MeanReversionStrategy:
         Returns:
             One of ``LONG``, ``SHORT``, ``EXIT_LONG``, ``EXIT_SHORT``, ``HOLD``.
         """
+        series = self.generate_signal_series(df, symbol)
+        if series.empty:
+            return "HOLD"
+        return str(series.iloc[-1])
+
+    def generate_signal_series(self, df: pd.DataFrame, symbol: str) -> pd.Series:
+        """
+        Return the actionable signal for every bar (single indicator pass).
+
+        Used by the live bot (via the last value) and by the backtest engine.
+        """
         normalized = self._normalize_symbol(symbol)
         threshold = self.THRESHOLDS.get(normalized)
         if threshold is None:
-            return "HOLD"
+            return pd.Series("HOLD", index=df.index, dtype=object)
 
         close = self._extract_close(df)
         if close is None or len(close) < self.PERIOD + 1:
-            return "HOLD"
+            return pd.Series("HOLD", index=df.index, dtype=object)
 
         sma = close.rolling(window=self.PERIOD, min_periods=self.PERIOD).mean()
-        # Population std matches classic Bollinger-band convention.
         std = close.rolling(window=self.PERIOD, min_periods=self.PERIOD).std(ddof=0)
         lower = sma - threshold * std
         upper = sma + threshold * std
@@ -60,40 +66,11 @@ class MeanReversionStrategy:
             | np.isnan(upper_vals)
         )
 
-        # Position entering the last bar = replay of all prior completed bars.
-        position = self._replay_position(
-            close_vals[:-1],
-            sma_vals[:-1],
-            lower_vals[:-1],
-            upper_vals[:-1],
-            valid[:-1],
-        )
-
-        # Emit the actionable signal for the most recent completed candle.
-        i = len(df) - 1  # df.iloc[-1]
-        if not bool(valid[i]):
-            return "HOLD"
-
-        return self._signal_for_bar(
-            price=float(close_vals[i]),
-            mean=float(sma_vals[i]),
-            lower=float(lower_vals[i]),
-            upper=float(upper_vals[i]),
-            position=position,
-        )
-
-    def _replay_position(
-        self,
-        close_vals: np.ndarray,
-        sma_vals: np.ndarray,
-        lower_vals: np.ndarray,
-        upper_vals: np.ndarray,
-        valid: np.ndarray,
-    ) -> str | None:
-        """Walk bars and return the open side after the final bar, if any."""
+        signals: list[str] = []
         position: str | None = None
         for i in range(len(close_vals)):
             if not valid[i]:
+                signals.append("HOLD")
                 continue
             signal = self._signal_for_bar(
                 price=close_vals[i],
@@ -103,7 +80,9 @@ class MeanReversionStrategy:
                 position=position,
             )
             position = self._next_position(position, signal)
-        return position
+            signals.append(signal)
+
+        return pd.Series(signals, index=df.index, dtype=object)
 
     @staticmethod
     def _signal_for_bar(

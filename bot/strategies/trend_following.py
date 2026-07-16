@@ -8,15 +8,30 @@ import pandas as pd
 
 class TrendFollowingStrategy:
     """
-    Dual-EMA crossover trend follower (50 EMA vs 200 EMA).
+    Dual-EMA crossover trend follower with per-symbol EMA spans.
+
+    Grid-search optima:
+        GLD -> fast=20, slow=100
+        USO -> fast=9,  slow=50
 
     A strict cross of the fast EMA above the slow EMA enters long; a strict
     cross below enters short or exits an existing long.
     """
 
-    FAST_PERIOD: int = 50
-    SLOW_PERIOD: int = 200
     SUPPORTED_SYMBOLS: frozenset[str] = frozenset({"GLD", "USO"})
+
+    def __init__(self, fast_ema: int = 20, slow_ema: int = 100) -> None:
+        """
+        Args:
+            fast_ema: Fast EMA span (must be strictly less than ``slow_ema``).
+            slow_ema: Slow EMA span used for crossover and warmup.
+        """
+        if fast_ema >= slow_ema:
+            raise ValueError(
+                f"fast_ema ({fast_ema}) must be strictly less than slow_ema ({slow_ema})"
+            )
+        self.FAST_PERIOD = int(fast_ema)
+        self.SLOW_PERIOD = int(slow_ema)
 
     def generate_signals(self, df: pd.DataFrame, symbol: str) -> str:
         """
@@ -32,13 +47,20 @@ class TrendFollowingStrategy:
         Returns:
             One of ``LONG``, ``SHORT``, ``EXIT_LONG``, ``EXIT_SHORT``, ``HOLD``.
         """
-        if self._normalize_symbol(symbol) not in self.SUPPORTED_SYMBOLS:
+        series = self.generate_signal_series(df, symbol)
+        if series.empty:
             return "HOLD"
+        return str(series.iloc[-1])
+
+    def generate_signal_series(self, df: pd.DataFrame, symbol: str) -> pd.Series:
+        """Return the actionable signal for every bar (single indicator pass)."""
+        if self._normalize_symbol(symbol) not in self.SUPPORTED_SYMBOLS:
+            return pd.Series("HOLD", index=df.index, dtype=object)
 
         close = self._extract_close(df)
         min_bars = self.SLOW_PERIOD + 1
         if close is None or len(close) < min_bars:
-            return "HOLD"
+            return pd.Series("HOLD", index=df.index, dtype=object)
 
         ema_fast = close.ewm(span=self.FAST_PERIOD, adjust=False).mean()
         ema_slow = close.ewm(span=self.SLOW_PERIOD, adjust=False).mean()
@@ -46,7 +68,6 @@ class TrendFollowingStrategy:
         fast_vals = ema_fast.to_numpy(dtype=float)
         slow_vals = ema_slow.to_numpy(dtype=float)
 
-        # Strict crosses on each bar (vectorized boolean masks).
         bullish_cross = (fast_vals[:-1] <= slow_vals[:-1]) & (
             fast_vals[1:] > slow_vals[1:]
         )
@@ -54,44 +75,20 @@ class TrendFollowingStrategy:
             fast_vals[1:] < slow_vals[1:]
         )
 
-        # Align cross flags to bar index 1..n-1; pad index 0 as False.
         bull_flags = np.concatenate(([False], bullish_cross))
         bear_flags = np.concatenate(([False], bearish_cross))
 
-        # Ignore crosses during EMA warmup (slow span not yet representative).
         warmup = self.SLOW_PERIOD - 1
         bull_flags[:warmup] = False
         bear_flags[:warmup] = False
         valid = ~(np.isnan(fast_vals) | np.isnan(slow_vals))
         valid[:warmup] = False
 
-        position = self._replay_position(
-            bull_flags[:-1],
-            bear_flags[:-1],
-            valid[:-1],
-        )
-
-        # Emit the actionable signal for the most recent completed candle.
-        i = len(df) - 1  # df.iloc[-1]
-        if not bool(valid[i]):
-            return "HOLD"
-
-        return self._signal_for_bar(
-            bullish_cross=bool(bull_flags[i]),
-            bearish_cross=bool(bear_flags[i]),
-            position=position,
-        )
-
-    def _replay_position(
-        self,
-        bull_flags: np.ndarray,
-        bear_flags: np.ndarray,
-        valid: np.ndarray,
-    ) -> str | None:
-        """Walk bars and return the open side after the final bar, if any."""
+        signals: list[str] = []
         position: str | None = None
-        for i in range(len(bull_flags)):
+        for i in range(len(fast_vals)):
             if not valid[i]:
+                signals.append("HOLD")
                 continue
             signal = self._signal_for_bar(
                 bullish_cross=bool(bull_flags[i]),
@@ -99,7 +96,9 @@ class TrendFollowingStrategy:
                 position=position,
             )
             position = self._next_position(position, signal)
-        return position
+            signals.append(signal)
+
+        return pd.Series(signals, index=df.index, dtype=object)
 
     @staticmethod
     def _signal_for_bar(

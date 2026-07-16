@@ -1,4 +1,4 @@
-"""Bot entrypoint: Alpaca client bootstrap, CSV logging, and monitoring loop."""
+"""Bot entrypoint: data fetch, signal evaluation, risk checks, and order execution."""
 
 from __future__ import annotations
 
@@ -7,18 +7,31 @@ import logging
 import os
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 import alpaca_trade_api as tradeapi
-from alpaca_trade_api.rest import APIError
+import pandas as pd
+from alpaca_trade_api.rest import APIError, TimeFrame, TimeFrameUnit
 from dotenv import load_dotenv
 
 try:
     from portfolio import Portfolio
     from risk_manager import RiskManager
+    from strategies import (
+        MeanReversionStrategy,
+        MomentumBreakoutStrategy,
+        TrendFollowingStrategy,
+    )
 except ImportError:  # python -m bot.main / package import
     from bot.portfolio import Portfolio
     from bot.risk_manager import RiskManager
+    from bot.strategies import (
+        MeanReversionStrategy,
+        MomentumBreakoutStrategy,
+        TrendFollowingStrategy,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -43,8 +56,20 @@ DAILY_PNL_COLUMNS = [
     "cumulative_pnl",
 ]
 
+# Strategy warmups (bars): GLD slow EMA=100, USO=50, SPY/QQQ SMA=50, BTC=40.
+# Fetch enough trailing bars for the longest lookback plus ATR buffer.
+MAX_STRATEGY_WARMUP = 100  # GLD TrendFollowing slow EMA
+ATR_BUFFER_BARS = 20
+BAR_LOOKBACK = MAX_STRATEGY_WARMUP + ATR_BUFFER_BARS + 30  # 150 bars
+# Calendar window so get_bars returns history even at midnight / off-session.
+# ~150 four-hour equity bars ≈ several months of RTH sessions.
+BAR_LOOKBACK_DAYS = 180
 LOOP_SLEEP_SECONDS = 60
 ERROR_BACKOFF_SECONDS = 120
+
+ENTRY_SIGNALS = frozenset({"LONG", "SHORT"})
+EXIT_SIGNALS = frozenset({"EXIT_LONG", "EXIT_SHORT"})
+ACTIONABLE_SIGNALS = ENTRY_SIGNALS | EXIT_SIGNALS
 
 
 def ensure_csv_logs(
@@ -74,6 +99,31 @@ def _ensure_csv_with_header(path: Path, columns: list[str]) -> None:
         writer.writeheader()
 
 
+def append_trade_log(
+    instrument: str,
+    direction: str,
+    entry_price: float | None,
+    exit_price: float | None,
+    profit_loss: float | None,
+    position_size: float,
+    trades_path: Path = TRADES_CSV,
+) -> None:
+    """Append one executed trade row to ``trades.csv``."""
+    with trades_path.open("a", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=TRADES_COLUMNS)
+        writer.writerow(
+            {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "instrument": instrument,
+                "direction": direction,
+                "entry price": "" if entry_price is None else f"{entry_price:.6f}",
+                "exit price": "" if exit_price is None else f"{exit_price:.6f}",
+                "profit/loss": "" if profit_loss is None else f"{profit_loss:.4f}",
+                "position size": f"{position_size:.6f}",
+            }
+        )
+
+
 def _normalize_base_url(raw_url: str) -> str:
     """Strip a trailing ``/v2`` so alpaca_trade_api can append the API version."""
     url = raw_url.rstrip("/")
@@ -88,12 +138,6 @@ def create_alpaca_client() -> tradeapi.REST:
 
     Required env vars: ``ALPACA_API_KEY``, ``ALPACA_SECRET_KEY``,
     ``ALPACA_BASE_URL``.
-
-    Returns:
-        Configured :class:`alpaca_trade_api.REST` instance.
-
-    Raises:
-        RuntimeError: If any required environment variable is missing.
     """
     load_dotenv(PROJECT_ROOT / ".env")
 
@@ -127,8 +171,417 @@ def create_alpaca_client() -> tradeapi.REST:
     )
 
 
+def build_universe(
+    mean_reversion: MeanReversionStrategy,
+    momentum: MomentumBreakoutStrategy,
+    trend_gld: TrendFollowingStrategy,
+    trend_uso: TrendFollowingStrategy,
+) -> dict[str, dict[str, Any]]:
+    """
+    Map each tradable symbol to its timeframe, strategy, and asset class.
+
+    Timeframes:
+        SPY / QQQ  -> 15Min
+        BTC/USD    -> 1Hour
+        GLD / USO  -> 4Hour
+
+    TrendFollowing uses distinct EMA pairs: GLD (20, 100), USO (9, 50).
+    """
+    tf_15min = TimeFrame(15, TimeFrameUnit.Minute)
+    tf_1hour = TimeFrame.Hour
+    tf_4hour = TimeFrame(4, TimeFrameUnit.Hour)
+
+    return {
+        "SPY": {
+            "timeframe": tf_15min,
+            "strategy": mean_reversion,
+            "crypto": False,
+            "min_bars": mean_reversion.PERIOD + ATR_BUFFER_BARS,
+        },
+        "QQQ": {
+            "timeframe": tf_15min,
+            "strategy": mean_reversion,
+            "crypto": False,
+            "min_bars": mean_reversion.PERIOD + ATR_BUFFER_BARS,
+        },
+        "BTC/USD": {
+            "timeframe": tf_1hour,
+            "strategy": momentum,
+            "crypto": True,
+            "min_bars": momentum.PERIOD + ATR_BUFFER_BARS,
+        },
+        "GLD": {
+            "timeframe": tf_4hour,
+            "strategy": trend_gld,
+            "crypto": False,
+            "min_bars": trend_gld.SLOW_PERIOD + ATR_BUFFER_BARS,
+        },
+        "USO": {
+            "timeframe": tf_4hour,
+            "strategy": trend_uso,
+            "crypto": False,
+            "min_bars": trend_uso.SLOW_PERIOD + ATR_BUFFER_BARS,
+        },
+    }
+
+
+def _broker_symbol(symbol: str) -> str:
+    """Alpaca position/order symbol form (crypto often without slash)."""
+    return symbol.replace("/", "")
+
+
+def _bars_start_iso(lookback_days: int) -> str:
+    """UTC RFC3339 start timestamp for Alpaca bar queries."""
+    start = datetime.now(timezone.utc) - timedelta(days=lookback_days)
+    return start.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def normalize_bars_df(bars_df: pd.DataFrame, symbol: str) -> pd.DataFrame:
+    """Normalize an Alpaca bars ``.df`` into a flat OHLCV frame."""
+    if bars_df is None or bars_df.empty:
+        return pd.DataFrame()
+
+    df = bars_df
+    # Multi-symbol responses are MultiIndexed by (symbol, timestamp).
+    if isinstance(df.index, pd.MultiIndex):
+        level0 = df.index.get_level_values(0)
+        for candidate in (symbol, _broker_symbol(symbol)):
+            if candidate in set(level0):
+                df = df.xs(candidate)
+                break
+        else:
+            df = df.xs(level0[0])
+
+    df = df.copy()
+    df.columns = [str(c).lower() for c in df.columns]
+
+    required = {"open", "high", "low", "close", "volume"}
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(f"{symbol}: bar data missing columns {sorted(missing)}")
+
+    return df[["open", "high", "low", "close", "volume"]].dropna(how="any")
+
+
+def fetch_ohlcv(
+    api: tradeapi.REST,
+    symbol: str,
+    timeframe: TimeFrame,
+    *,
+    crypto: bool,
+    limit: int = BAR_LOOKBACK,
+    start: str | None = None,
+    end: str | None = None,
+    lookback_days: int = BAR_LOOKBACK_DAYS,
+) -> pd.DataFrame:
+    """
+    Fetch trailing OHLCV bars and return a normalized pandas DataFrame.
+
+    Always sends an explicit ``start``/``end`` window (default: now − 60 days
+    through now) so Alpaca returns history near midnight / outside RTH.
+
+    Important: Alpaca's ``limit`` counts forward from ``start``, so we request
+    a large page for the full calendar window and then keep only the trailing
+    ``limit`` rows client-side.
+
+    Uses ``get_crypto_bars`` for BTC/USD and ``get_bars`` for equities.
+    """
+    if start is None:
+        start = _bars_start_iso(lookback_days)
+    if end is None:
+        end = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # Request the full lookback window; truncate to the newest bars afterward.
+    request_limit = 10_000
+    kwargs: dict[str, Any] = {
+        "start": start,
+        "end": end,
+        "limit": request_limit,
+    }
+
+    if crypto:
+        bars = api.get_crypto_bars(symbol, timeframe, **kwargs)
+    else:
+        # Free / paper keys typically cannot query recent SIP; use IEX.
+        bars = api.get_bars(symbol, timeframe, feed="iex", **kwargs)
+
+    df = normalize_bars_df(bars.df, symbol)
+    if df.empty:
+        return df
+
+    # Keep the most recent ``limit`` bars (live bot) or full page (backtest).
+    if limit is not None and len(df) > limit:
+        df = df.iloc[-limit:].copy()
+
+    return df
+
+
+def _lookup_position(
+    positions: dict[str, dict[str, Any]],
+    symbol: str,
+) -> dict[str, Any] | None:
+    """Find an open position under either ``BTC/USD`` or ``BTCUSD`` keys."""
+    for key in (symbol, _broker_symbol(symbol), symbol.replace("-", "/")):
+        if key in positions:
+            return positions[key]
+    return None
+
+
+def _format_qty(qty: float, *, crypto: bool) -> float:
+    """Round order quantity to broker-acceptable precision."""
+    if qty <= 0:
+        return 0.0
+    if crypto:
+        return float(f"{qty:.6f}")
+    # Equities: whole shares (fractional optional; keep integer for simplicity).
+    return float(int(qty))
+
+
+def execute_signal(
+    api: tradeapi.REST,
+    portfolio: Portfolio,
+    risk_manager: RiskManager,
+    symbol: str,
+    signal: str,
+    df: pd.DataFrame,
+    *,
+    crypto: bool,
+) -> None:
+    """
+    Apply circuit-breaker / correlation gates, then enter or exit a position.
+
+    Entry: ATR-based sizing + market order.
+    Exit: ``close_position`` for the symbol.
+    """
+    if signal not in ACTIONABLE_SIGNALS:
+        return
+
+    # 1) Global kill-switch: >10% drawdown from peak equity.
+    if portfolio.check_circuit_breaker():
+        logger.warning(
+            "%s %s blocked — circuit breaker halted trading",
+            symbol,
+            signal,
+        )
+        return
+
+    open_positions = portfolio.get_positions()
+
+    # 2) Correlation filter: block BTC longs when already long SPY + QQQ.
+    if symbol in RiskManager._BTC_SYMBOLS and signal == "LONG":
+        if not risk_manager.correlation_filter(symbol, "long", open_positions):
+            logger.warning(
+                "%s LONG blocked by correlation filter (long SPY+QQQ)",
+                symbol,
+            )
+            return
+
+    broker_symbol = _broker_symbol(symbol) if crypto else symbol
+
+    if signal in ENTRY_SIGNALS:
+        _execute_entry(
+            api=api,
+            portfolio=portfolio,
+            risk_manager=risk_manager,
+            symbol=symbol,
+            broker_symbol=broker_symbol,
+            signal=signal,
+            df=df,
+            crypto=crypto,
+            open_positions=open_positions,
+        )
+    else:
+        _execute_exit(
+            api=api,
+            symbol=symbol,
+            broker_symbol=broker_symbol,
+            signal=signal,
+            open_positions=open_positions,
+        )
+
+
+def _execute_entry(
+    api: tradeapi.REST,
+    portfolio: Portfolio,
+    risk_manager: RiskManager,
+    symbol: str,
+    broker_symbol: str,
+    signal: str,
+    df: pd.DataFrame,
+    *,
+    crypto: bool,
+    open_positions: dict[str, dict[str, Any]],
+) -> None:
+    """Size and submit a market entry order, then log the fill intent."""
+    existing = _lookup_position(open_positions, symbol)
+    if existing is not None:
+        logger.info(
+            "%s %s skipped — position already open (qty=%s)",
+            symbol,
+            signal,
+            existing.get("qty"),
+        )
+        return
+
+    equity = portfolio.get_equity()
+    atr = risk_manager.calculate_atr(df)
+    raw_qty = risk_manager.calculate_position_size(equity, atr)
+    qty = _format_qty(raw_qty, crypto=crypto)
+
+    if qty <= 0:
+        logger.warning(
+            "%s %s skipped — sized qty too small (raw=%.6f, atr=%.6f, equity=%.2f)",
+            symbol,
+            signal,
+            raw_qty,
+            atr,
+            equity,
+        )
+        return
+
+    side = "buy" if signal == "LONG" else "sell"
+    time_in_force = "gtc" if crypto else "day"
+
+    logger.info(
+        "Submitting %s %s qty=%s (ATR=%.6f, equity=%.2f)",
+        signal,
+        broker_symbol,
+        qty,
+        atr,
+        equity,
+    )
+    # Crypto data uses BTC/USD; trading endpoints often accept BTCUSD.
+    order_symbol = broker_symbol if crypto else symbol
+    order = api.submit_order(
+        symbol=order_symbol,
+        qty=qty,
+        side=side,
+        type="market",
+        time_in_force=time_in_force,
+    )
+
+    entry_price = float(df["close"].iloc[-1])
+    # Prefer broker-reported fill price when available.
+    filled = getattr(order, "filled_avg_price", None)
+    if filled not in (None, "", "0"):
+        try:
+            entry_price = float(filled)
+        except (TypeError, ValueError):
+            pass
+
+    append_trade_log(
+        instrument=symbol,
+        direction=signal,
+        entry_price=entry_price,
+        exit_price=None,
+        profit_loss=None,
+        position_size=qty,
+    )
+    logger.info("Logged ENTRY %s %s qty=%s @ %.6f", signal, symbol, qty, entry_price)
+
+
+def _execute_exit(
+    api: tradeapi.REST,
+    symbol: str,
+    broker_symbol: str,
+    signal: str,
+    open_positions: dict[str, dict[str, Any]],
+) -> None:
+    """Close an open position and log realized-style P&L from the open lot."""
+    existing = _lookup_position(open_positions, symbol)
+    if existing is None:
+        logger.info("%s %s skipped — no open position to close", symbol, signal)
+        return
+
+    entry_price = float(existing.get("avg_entry_price", 0.0))
+    exit_price = float(existing.get("current_price", 0.0))
+    profit_loss = float(existing.get("unrealized_pl", 0.0))
+    qty = abs(float(existing.get("qty", 0.0)))
+
+    # Try slash and compact crypto symbols for close_position.
+    close_candidates = [symbol, broker_symbol]
+    last_error: Exception | None = None
+    for candidate in dict.fromkeys(close_candidates):  # preserve order, unique
+        try:
+            api.close_position(candidate)
+            last_error = None
+            break
+        except APIError as exc:
+            last_error = exc
+            continue
+
+    if last_error is not None:
+        raise last_error
+
+    append_trade_log(
+        instrument=symbol,
+        direction=signal,
+        entry_price=entry_price,
+        exit_price=exit_price,
+        profit_loss=profit_loss,
+        position_size=qty,
+    )
+    logger.info(
+        "Logged EXIT %s %s qty=%s entry=%.6f exit=%.6f pnl=%.4f",
+        signal,
+        symbol,
+        qty,
+        entry_price,
+        exit_price,
+        profit_loss,
+    )
+
+
+def process_symbol(
+    api: tradeapi.REST,
+    portfolio: Portfolio,
+    risk_manager: RiskManager,
+    symbol: str,
+    config: dict[str, Any],
+) -> None:
+    """Fetch bars, evaluate the strategy, and optionally execute the signal."""
+    strategy = config["strategy"]
+    timeframe = config["timeframe"]
+    crypto = bool(config["crypto"])
+
+    try:
+        df = fetch_ohlcv(api, symbol, timeframe, crypto=crypto, limit=BAR_LOOKBACK)
+    except (APIError, ConnectionError, TimeoutError, OSError) as exc:
+        logger.error("%s data fetch failed: %s", symbol, exc)
+        return
+
+    min_bars = int(config.get("min_bars", MAX_STRATEGY_WARMUP + ATR_BUFFER_BARS))
+    if df.empty or len(df) < min_bars:
+        logger.warning(
+            "%s insufficient bar history (%s rows, need >= %s)",
+            symbol,
+            len(df),
+            min_bars,
+        )
+        return
+
+    signal = strategy.generate_signals(df, symbol)
+    logger.info("%s signal=%s bars=%s", symbol, signal, len(df))
+
+    if signal not in ACTIONABLE_SIGNALS:
+        return
+
+    try:
+        execute_signal(
+            api,
+            portfolio,
+            risk_manager,
+            symbol,
+            signal,
+            df,
+            crypto=crypto,
+        )
+    except (APIError, ConnectionError, TimeoutError, OSError, ValueError) as exc:
+        logger.error("%s execution failed for %s: %s", symbol, signal, exc)
+
+
 def main() -> None:
-    """Initialize services and run the continuous monitoring loop."""
+    """Initialize strategies/services and run the continuous execution loop."""
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
@@ -140,17 +593,39 @@ def main() -> None:
     portfolio = Portfolio(api)
     risk_manager = RiskManager()
 
+    # Optimized strategy instances (grid-search defaults hardcoded in classes /
+    # constructors). GLD and USO need distinct EMA pairs.
+    mean_reversion = MeanReversionStrategy()
+    momentum = MomentumBreakoutStrategy()
+    trend_gld = TrendFollowingStrategy(fast_ema=20, slow_ema=100)
+    trend_uso = TrendFollowingStrategy(fast_ema=9, slow_ema=50)
+    universe = build_universe(mean_reversion, momentum, trend_gld, trend_uso)
+
     logger.info(
-        "Initialized Portfolio and RiskManager (ATR period=%s, risk=%.0f%%/ATR)",
-        risk_manager.ATR_PERIOD,
+        "Initialized %s symbols | ATR risk=%.0f%% | lookback=%s bars "
+        "(max warmup=%s: GLD EMA %s/%s, USO EMA %s/%s, MR SMA=%s, MOM=%s)",
+        len(universe),
         risk_manager.RISK_FRACTION * 100,
+        BAR_LOOKBACK,
+        MAX_STRATEGY_WARMUP,
+        trend_gld.FAST_PERIOD,
+        trend_gld.SLOW_PERIOD,
+        trend_uso.FAST_PERIOD,
+        trend_uso.SLOW_PERIOD,
+        mean_reversion.PERIOD,
+        momentum.PERIOD,
     )
 
     while True:
         try:
-            # Strategy execution will be wired here in a later iteration.
             logger.info("Bot running and monitoring...")
+
+            for symbol, config in universe.items():
+                process_symbol(api, portfolio, risk_manager, symbol, config)
+
+            # Pace requests to stay under Alpaca rate limits.
             time.sleep(LOOP_SLEEP_SECONDS)
+
         except APIError as exc:
             logger.error(
                 "Alpaca API error (disconnect/rate limit): %s — backing off %ss",

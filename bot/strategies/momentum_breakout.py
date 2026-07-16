@@ -10,21 +10,22 @@ class MomentumBreakoutStrategy:
     """
     Donchian-style breakout with a volume confirmation filter.
 
-    A 20-period channel (prior highs/lows) and 20-period average volume
-    define entries. Trailing stops (e.g. 2x ATR) are deferred to RiskManager.
+    A 40-period channel (prior highs/lows) and 2.0× average volume
+    (grid-search optimum) define entries. Trailing stops (e.g. 2x ATR)
+    are deferred to RiskManager.
     """
 
-    PERIOD: int = 20
-    VOLUME_MULTIPLIER: float = 1.5
+    PERIOD: int = 40
+    VOLUME_MULTIPLIER: float = 2.0
     _BTC_SYMBOLS: frozenset[str] = frozenset({"BTC/USD", "BTCUSD", "BTC-USD"})
 
     def generate_signals(self, df: pd.DataFrame, symbol: str) -> str:
         """
         Evaluate the latest completed candle and return an actionable signal.
 
-        Long: close strictly above the prior 20-period high with volume
+        Long: close strictly above the prior 40-period high with volume
         confirmation. Short / exit-long: close strictly below the prior
-        20-period low with volume confirmation.
+        40-period low with volume confirmation.
 
         Args:
             df: OHLCV dataframe with ``high``, ``low``, ``close``, ``volume``.
@@ -33,14 +34,20 @@ class MomentumBreakoutStrategy:
         Returns:
             One of ``LONG``, ``SHORT``, ``EXIT_LONG``, ``EXIT_SHORT``, ``HOLD``.
         """
-        if self._normalize_symbol(symbol) not in self._BTC_SYMBOLS:
+        series = self.generate_signal_series(df, symbol)
+        if series.empty:
             return "HOLD"
+        return str(series.iloc[-1])
+
+    def generate_signal_series(self, df: pd.DataFrame, symbol: str) -> pd.Series:
+        """Return the actionable signal for every bar (single indicator pass)."""
+        if self._normalize_symbol(symbol) not in self._BTC_SYMBOLS:
+            return pd.Series("HOLD", index=df.index, dtype=object)
 
         frame = self._normalize_ohlcv(df)
         if frame is None or len(frame) < self.PERIOD + 2:
-            return "HOLD"
+            return pd.Series("HOLD", index=df.index, dtype=object)
 
-        # Prior channel / volume so the current bar can break them (no lookahead).
         rolling_high = (
             frame["high"]
             .rolling(window=self.PERIOD, min_periods=self.PERIOD)
@@ -71,33 +78,11 @@ class MomentumBreakoutStrategy:
         breakout_short = (close < low_ch) & volume_ok
         valid = ~(np.isnan(high_ch) | np.isnan(low_ch) | np.isnan(avg_vol))
 
-        position = self._replay_position(
-            breakout_long[:-1],
-            breakout_short[:-1],
-            valid[:-1],
-        )
-
-        # Emit the actionable signal for the most recent completed candle.
-        i = len(df) - 1  # df.iloc[-1]
-        if not bool(valid[i]):
-            return "HOLD"
-
-        return self._signal_for_bar(
-            breakout_long=bool(breakout_long[i]),
-            breakout_short=bool(breakout_short[i]),
-            position=position,
-        )
-
-    def _replay_position(
-        self,
-        breakout_long: np.ndarray,
-        breakout_short: np.ndarray,
-        valid: np.ndarray,
-    ) -> str | None:
-        """Walk bars and return the open side after the final bar, if any."""
+        signals: list[str] = []
         position: str | None = None
-        for i in range(len(breakout_long)):
+        for i in range(len(close)):
             if not valid[i]:
+                signals.append("HOLD")
                 continue
             signal = self._signal_for_bar(
                 breakout_long=bool(breakout_long[i]),
@@ -105,7 +90,9 @@ class MomentumBreakoutStrategy:
                 position=position,
             )
             position = self._next_position(position, signal)
-        return position
+            signals.append(signal)
+
+        return pd.Series(signals, index=df.index, dtype=object)
 
     @staticmethod
     def _signal_for_bar(
