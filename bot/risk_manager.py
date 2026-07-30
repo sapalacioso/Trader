@@ -18,6 +18,9 @@ class RiskManager:
     # Hard portfolio ceiling: min(20% of equity, $20k) notional per trade.
     MAX_ALLOCATION_FRACTION: float = 0.20
     MAX_POSITION_NOTIONAL_USD: float = 20_000.0
+    # Alpaca fractional-share minimum for equity orders.
+    MIN_FRACTIONAL_QTY: float = 0.01
+    QTY_PRECISION: int = 4
 
     # Symbols treated as equivalent for the BTC long correlation gate.
     _BTC_SYMBOLS: frozenset[str] = frozenset({"BTC/USD", "BTCUSD", "BTC-USD"})
@@ -97,6 +100,10 @@ class RiskManager:
                                  MAX_POSITION_NOTIONAL_USD)
             if qty * price > max_allocation:
                 qty = max_allocation / price
+            qty = round(qty, QTY_PRECISION)
+
+        Fractional shares are supported (never truncated to ``int``). Sizes
+        below Alpaca's ``MIN_FRACTIONAL_QTY`` (0.01) are skipped.
 
         Args:
             equity: Total account equity in quote currency.
@@ -104,7 +111,8 @@ class RiskManager:
             price: Current instrument price (quote currency per unit).
 
         Returns:
-            Position size in instrument units (shares / coins).
+            Position size in instrument units (shares / coins), rounded to
+            4 decimal places, or ``0.0`` when below the fractional minimum.
 
         Raises:
             ValueError: If equity, ATR, or price are not positive.
@@ -139,6 +147,14 @@ class RiskManager:
                 capped_qty,
             )
             qty = capped_qty
+
+        qty = round(float(qty), self.QTY_PRECISION)
+        if qty < self.MIN_FRACTIONAL_QTY:
+            logger.warning(
+                "Position size below fractional threshold (0.01 shares); "
+                "skipping trade"
+            )
+            return 0.0
 
         return qty
 

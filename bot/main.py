@@ -480,13 +480,16 @@ def _lookup_position(
 
 
 def _format_qty(qty: float, *, crypto: bool) -> float:
-    """Round order quantity to broker-acceptable precision."""
+    """Round order quantity to broker-acceptable precision (fractional OK)."""
     if qty <= 0:
         return 0.0
     if crypto:
         return float(f"{qty:.6f}")
-    # Equities: whole shares (fractional optional; keep integer for simplicity).
-    return float(int(qty))
+    # Equities: Alpaca fractional shares (min 0.01); never truncate to int.
+    sized = round(float(qty), 4)
+    if sized < 0.01:
+        return 0.0
+    return sized
 
 
 def execute_signal(
@@ -594,12 +597,15 @@ def _execute_entry(
 
     side = "buy" if signal == "LONG" else "sell"
     time_in_force = "gtc" if crypto else "day"
+    # Pass qty as a float string so fractional shares serialize cleanly
+    # (avoids binary float artifacts in the Alpaca JSON payload).
+    qty_payload = f"{qty:.6f}" if crypto else f"{qty:.4f}"
 
     logger.info(
         "Submitting %s %s qty=%s (ATR=%.6f, equity=%.2f)",
         signal,
         broker_symbol,
-        qty,
+        qty_payload,
         atr,
         equity,
     )
@@ -607,7 +613,7 @@ def _execute_entry(
     order_symbol = broker_symbol if crypto else symbol
     order = api.submit_order(
         symbol=order_symbol,
-        qty=qty,
+        qty=qty_payload,
         side=side,
         type="market",
         time_in_force=time_in_force,
