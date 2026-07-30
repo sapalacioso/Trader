@@ -26,9 +26,13 @@ def run_reporter() -> None:
 
 
 def main() -> None:
-    schedule.every().day.at("07:00").do(run_reporter)
-    schedule.every().day.at("21:00").do(run_reporter)
-    logger.info("Scheduler started — reporter will run daily at 07:00 and 21:00")
+    # VPS clock is UTC; schedule times below are UTC equivalents of America/Bogota (UTC-5).
+    schedule.every().day.at("12:00").do(run_reporter)  # 07:00 AM UTC-5 / Bogota
+    schedule.every().day.at("02:00").do(run_reporter)  # 09:00 PM UTC-5 / Bogota
+    logger.info(
+        "Scheduler started — reporter will run daily at 12:00 UTC (07:00 Bogota) "
+        "and 02:00 UTC (21:00 Bogota)"
+    )
 
     while True:
         schedule.run_pending()
