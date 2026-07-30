@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import csv
 import logging
 import os
@@ -122,6 +123,157 @@ def append_trade_log(
                 "position size": f"{position_size:.6f}",
             }
         )
+        handle.flush()
+
+
+def _read_last_daily_pnl_row(
+    daily_pnl_path: Path = DAILY_PNL_CSV,
+) -> dict[str, str] | None:
+    """Return the last data row from ``daily_pnl.csv``, or ``None`` if empty."""
+    if not daily_pnl_path.exists():
+        return None
+
+    with daily_pnl_path.open("r", newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        last_row: dict[str, str] | None = None
+        for row in reader:
+            if any(str(value).strip() for value in row.values()):
+                last_row = {str(k): str(v) for k, v in row.items()}
+        return last_row
+
+
+def _parse_daily_pnl_timestamp(raw_date: str) -> datetime:
+    """Parse a ``daily_pnl.csv`` date cell into an aware UTC datetime."""
+    text = raw_date.strip()
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        parsed = datetime.strptime(text[:10], "%Y-%m-%d")
+
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def load_last_daily_pnl_log_time(
+    daily_pnl_path: Path = DAILY_PNL_CSV,
+) -> datetime | None:
+    """Return the UTC timestamp of the most recent daily PnL row, if any."""
+    last_row = _read_last_daily_pnl_row(daily_pnl_path)
+    if last_row is None:
+        return None
+    raw = last_row.get("date", "").strip()
+    if not raw:
+        return None
+    return _parse_daily_pnl_timestamp(raw)
+
+
+def append_daily_pnl_log(
+    equity: float,
+    daily_pnl: float,
+    cumulative_pnl: float,
+    *,
+    when: datetime | None = None,
+    daily_pnl_path: Path = DAILY_PNL_CSV,
+) -> None:
+    """
+    Append one equity snapshot to ``daily_pnl.csv`` and flush to disk.
+
+    Columns: ``date,equity,daily_pnl,cumulative_pnl``.
+    """
+    stamp = when or datetime.now(timezone.utc)
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    else:
+        stamp = stamp.astimezone(timezone.utc)
+
+    daily_pnl_path.parent.mkdir(parents=True, exist_ok=True)
+    with daily_pnl_path.open("a", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=DAILY_PNL_COLUMNS)
+        writer.writerow(
+            {
+                "date": stamp.date().isoformat(),
+                "equity": f"{equity:.4f}",
+                "daily_pnl": f"{daily_pnl:.4f}",
+                "cumulative_pnl": f"{cumulative_pnl:.4f}",
+            }
+        )
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def should_log_daily_pnl(last_logged_at: datetime | None, now: datetime) -> bool:
+    """True when no prior log, a new UTC calendar day started, or 24h elapsed."""
+    if last_logged_at is None:
+        return True
+    if now.date() > last_logged_at.astimezone(timezone.utc).date():
+        return True
+    return (now - last_logged_at) >= timedelta(hours=24)
+
+
+def log_daily_pnl_snapshot(
+    portfolio: Portfolio,
+    *,
+    when: datetime | None = None,
+    daily_pnl_path: Path = DAILY_PNL_CSV,
+) -> datetime:
+    """
+    Fetch latest Alpaca equity and append a daily PnL row.
+
+    ``daily_pnl`` is the change vs the previous logged equity.
+    ``cumulative_pnl`` is the running sum of daily PnL (0 on the first row).
+    """
+    stamp = when or datetime.now(timezone.utc)
+    equity = float(portfolio.get_equity())
+
+    last_row = _read_last_daily_pnl_row(daily_pnl_path)
+    if last_row is None:
+        daily_pnl = 0.0
+        cumulative_pnl = 0.0
+    else:
+        prev_equity = float(last_row.get("equity") or 0.0)
+        prev_cumulative = float(last_row.get("cumulative_pnl") or 0.0)
+        daily_pnl = equity - prev_equity
+        cumulative_pnl = prev_cumulative + daily_pnl
+
+    append_daily_pnl_log(
+        equity,
+        daily_pnl,
+        cumulative_pnl,
+        when=stamp,
+        daily_pnl_path=daily_pnl_path,
+    )
+    logger.info(
+        "Logged daily PnL: date=%s equity=%.4f daily_pnl=%.4f cumulative_pnl=%.4f",
+        stamp.date().isoformat(),
+        equity,
+        daily_pnl,
+        cumulative_pnl,
+    )
+    return stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
+
+
+def maybe_log_daily_pnl(
+    portfolio: Portfolio,
+    last_logged_at: datetime | None,
+    *,
+    daily_pnl_path: Path = DAILY_PNL_CSV,
+    force: bool = False,
+) -> datetime | None:
+    """
+    Append a daily equity row when due (or when ``force`` is True).
+
+    Returns the updated last-log timestamp when a row is written; otherwise
+    returns ``last_logged_at`` unchanged.
+    """
+    now = datetime.now(timezone.utc)
+    if not force and not should_log_daily_pnl(last_logged_at, now):
+        return last_logged_at
+    return log_daily_pnl_snapshot(
+        portfolio,
+        when=now,
+        daily_pnl_path=daily_pnl_path,
+    )
 
 
 def _normalize_base_url(raw_url: str) -> str:
@@ -425,7 +577,8 @@ def _execute_entry(
 
     equity = portfolio.get_equity()
     atr = risk_manager.calculate_atr(df)
-    raw_qty = risk_manager.calculate_position_size(equity, atr)
+    price = float(df["close"].iloc[-1])
+    raw_qty = risk_manager.calculate_position_size(equity, atr, price)
     qty = _format_qty(raw_qty, crypto=crypto)
 
     if qty <= 0:
@@ -580,8 +733,26 @@ def process_symbol(
         logger.error("%s execution failed for %s: %s", symbol, signal, exc)
 
 
-def main() -> None:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse command-line flags for the live bot entrypoint."""
+    parser = argparse.ArgumentParser(
+        description="Live paper/live trading bot entrypoint.",
+    )
+    parser.add_argument(
+        "--test-pnl-log",
+        action="store_true",
+        help=(
+            "Fetch current Alpaca equity, append one test row to daily_pnl.csv, "
+            "and exit."
+        ),
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
     """Initialize strategies/services and run the continuous execution loop."""
+    args = parse_args(argv)
+
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
@@ -591,6 +762,15 @@ def main() -> None:
     ensure_csv_logs()
     api = create_alpaca_client()
     portfolio = Portfolio(api)
+
+    if args.test_pnl_log:
+        log_daily_pnl_snapshot(portfolio)
+        logger.info(
+            "Wrote test daily PnL row to %s; exiting (--test-pnl-log).",
+            DAILY_PNL_CSV,
+        )
+        return
+
     risk_manager = RiskManager()
 
     # Optimized strategy instances (grid-search defaults hardcoded in classes /
@@ -600,6 +780,8 @@ def main() -> None:
     trend_gld = TrendFollowingStrategy(fast_ema=20, slow_ema=100)
     trend_uso = TrendFollowingStrategy(fast_ema=9, slow_ema=50)
     universe = build_universe(mean_reversion, momentum, trend_gld, trend_uso)
+
+    last_daily_pnl_log_at = load_last_daily_pnl_log_time(DAILY_PNL_CSV)
 
     logger.info(
         "Initialized %s symbols | ATR risk=%.0f%% | lookback=%s bars "
@@ -619,6 +801,11 @@ def main() -> None:
     while True:
         try:
             logger.info("Bot running and monitoring...")
+
+            last_daily_pnl_log_at = maybe_log_daily_pnl(
+                portfolio,
+                last_daily_pnl_log_at,
+            )
 
             for symbol, config in universe.items():
                 process_symbol(api, portfolio, risk_manager, symbol, config)

@@ -215,7 +215,7 @@ def run_symbol_backtest(
         if entry_side is not None:
             try:
                 atr = risk_manager.calculate_atr(window)
-                qty = risk_manager.calculate_position_size(equity, atr)
+                qty = risk_manager.calculate_position_size(equity, atr, mark)
             except ValueError:
                 qty = 0.0
 

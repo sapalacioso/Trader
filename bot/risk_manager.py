@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Mapping
 
 import pandas as pd
+
+logger = logging.getLogger(__name__)
 
 
 class RiskManager:
@@ -12,6 +15,9 @@ class RiskManager:
 
     ATR_PERIOD: int = 14
     RISK_FRACTION: float = 0.01  # 1% of equity per 1 ATR adverse move
+    # Hard portfolio ceiling: min(20% of equity, $20k) notional per trade.
+    MAX_ALLOCATION_FRACTION: float = 0.20
+    MAX_POSITION_NOTIONAL_USD: float = 20_000.0
 
     # Symbols treated as equivalent for the BTC long correlation gate.
     _BTC_SYMBOLS: frozenset[str] = frozenset({"BTC/USD", "BTCUSD", "BTC-USD"})
@@ -74,31 +80,67 @@ class RiskManager:
 
         return float(latest_atr)
 
-    def calculate_position_size(self, equity: float, atr: float) -> float:
+    def calculate_position_size(
+        self,
+        equity: float,
+        atr: float,
+        price: float,
+    ) -> float:
         """
-        Size a position so that a 1 ATR move against it equals 1% of equity.
+        Size a position so that a 1 ATR move against it equals 1% of equity,
+        then enforce a hard notional ceiling per trade.
 
         Formula::
 
-            position_size = (RISK_FRACTION * equity) / atr
+            qty = (RISK_FRACTION * equity) / atr
+            max_allocation = min(equity * MAX_ALLOCATION_FRACTION,
+                                 MAX_POSITION_NOTIONAL_USD)
+            if qty * price > max_allocation:
+                qty = max_allocation / price
 
         Args:
             equity: Total account equity in quote currency.
             atr: Current ATR of the instrument (same units as price).
+            price: Current instrument price (quote currency per unit).
 
         Returns:
             Position size in instrument units (shares / coins).
 
         Raises:
-            ValueError: If equity or ATR are not positive.
+            ValueError: If equity, ATR, or price are not positive.
         """
         if equity <= 0:
             raise ValueError("Equity must be positive for position sizing.")
         if atr <= 0:
             raise ValueError("ATR must be positive for position sizing.")
+        if price <= 0:
+            raise ValueError("Price must be positive for position sizing.")
 
         risk_amount = equity * self.RISK_FRACTION
-        return risk_amount / atr
+        qty = risk_amount / atr
+
+        max_allocation = min(
+            equity * self.MAX_ALLOCATION_FRACTION,
+            self.MAX_POSITION_NOTIONAL_USD,
+        )
+        notional = qty * price
+        if notional > max_allocation:
+            capped_qty = max_allocation / price
+            logger.warning(
+                "Position size capped by risk ceiling: "
+                "ATR qty=%.6f notional=$%.2f exceeds max_allocation=$%.2f "
+                "(equity=$%.2f, %.0f%% / $%.0f hard cap) → qty=%.6f",
+                qty,
+                notional,
+                max_allocation,
+                equity,
+                self.MAX_ALLOCATION_FRACTION * 100,
+                self.MAX_POSITION_NOTIONAL_USD,
+                capped_qty,
+            )
+            qty = capped_qty
+
+        return qty
 
     def correlation_filter(
         self,
