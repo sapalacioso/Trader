@@ -6,8 +6,44 @@ import logging
 from typing import Any
 
 import alpaca_trade_api as tradeapi
+from alpaca_trade_api.rest import APIError
 
 logger = logging.getLogger(__name__)
+
+
+def _symbol_candidates(symbol: str) -> list[str]:
+    """Return unique ticker forms (slash vs compact crypto symbols)."""
+    candidates = [symbol, symbol.replace("/", ""), symbol.replace("-", "/")]
+    seen: set[str] = set()
+    unique: list[str] = []
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        unique.append(candidate)
+    return unique
+
+
+def _is_missing_position(exc: APIError) -> bool:
+    """True when Alpaca reports no open position for the queried symbol."""
+    status = getattr(exc, "status_code", None)
+    if status == 404:
+        return True
+    text = str(exc).lower()
+    return "not found" in text or "does not exist" in text
+
+
+def _position_payload(position: Any) -> dict[str, Any]:
+    """Normalize an Alpaca Position object into the bot's dict shape."""
+    qty = float(position.qty)
+    return {
+        "qty": qty,
+        "side": "long" if qty > 0 else "short",
+        "market_value": float(position.market_value),
+        "avg_entry_price": float(position.avg_entry_price),
+        "unrealized_pl": float(position.unrealized_pl),
+        "current_price": float(position.current_price),
+    }
 
 
 class Portfolio:
@@ -63,6 +99,35 @@ class Portfolio:
             }
 
         return result
+
+    def get_position(self, symbol: str) -> dict[str, Any] | None:
+        """
+        Fetch the live Alpaca position for one symbol.
+
+        Queries ``GET /v2/positions/{symbol}`` (not the bulk list). Tries slash
+        and compact crypto tickers (``BTC/USD`` vs ``BTCUSD``). Returns
+        ``None`` when Alpaca reports no open position (HTTP 404).
+
+        Args:
+            symbol: Strategy ticker, e.g. ``QQQ`` or ``BTC/USD``.
+
+        Returns:
+            Position details including ``qty``, or ``None`` if flat.
+        """
+        last_missing: APIError | None = None
+        for candidate in _symbol_candidates(symbol):
+            try:
+                position = self.api.get_position(candidate)
+            except APIError as exc:
+                if _is_missing_position(exc):
+                    last_missing = exc
+                    continue
+                raise
+            return _position_payload(position)
+
+        if last_missing is not None:
+            logger.debug("No Alpaca position for %s: %s", symbol, last_missing)
+        return None
 
     def check_circuit_breaker(self) -> bool:
         """

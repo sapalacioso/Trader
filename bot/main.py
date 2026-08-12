@@ -479,6 +479,51 @@ def _lookup_position(
     return None
 
 
+def _held_qty(portfolio: Portfolio, symbol: str) -> float:
+    """Live share count for ``symbol`` from Alpaca (0.0 if flat / 404)."""
+    position = portfolio.get_position(symbol)
+    if position is None:
+        return 0.0
+    try:
+        return float(position.get("qty") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _should_ignore_long(portfolio: Portfolio, symbol: str) -> bool:
+    """
+    Block a LONG when the book is not flat for this instrument.
+
+    A new buy is allowed only when Alpaca reports exactly 0 shares.
+    """
+    qty = _held_qty(portfolio, symbol)
+    if qty == 0.0:
+        return False
+    logger.info("Already holding position for %s, ignoring LONG signal.", symbol)
+    return True
+
+
+def _has_open_buy_order(api: tradeapi.REST, symbol: str) -> bool:
+    """True when a working buy order already exists for ``symbol``."""
+    wanted = {symbol, _broker_symbol(symbol), symbol.replace("-", "/")}
+    wanted |= {item.replace("/", "") for item in wanted}
+    try:
+        orders = api.list_orders(status="open", nested=False)
+    except APIError as exc:
+        logger.warning("Could not list open orders for %s: %s", symbol, exc)
+        return False
+
+    for order in orders:
+        order_side = str(getattr(order, "side", "")).lower()
+        if order_side != "buy":
+            continue
+        order_symbol = str(getattr(order, "symbol", ""))
+        compact = order_symbol.replace("/", "")
+        if order_symbol in wanted or compact in wanted:
+            return True
+    return False
+
+
 def _format_qty(qty: float, *, crypto: bool) -> float:
     """Round order quantity to broker-acceptable precision (fractional OK)."""
     if qty <= 0:
@@ -505,8 +550,8 @@ def execute_signal(
     """
     Apply circuit-breaker / correlation gates, then enter or exit a position.
 
-    Entry: ATR-based sizing + market order.
-    Exit: ``close_position`` for the symbol.
+    Entry: live Alpaca position check (qty must be 0) + ATR-based sizing +
+    market order. Exit: ``close_position`` for the symbol.
     """
     if signal not in ACTIONABLE_SIGNALS:
         return
@@ -522,7 +567,11 @@ def execute_signal(
 
     open_positions = portfolio.get_positions()
 
-    # 2) Correlation filter: block BTC longs when already long SPY + QQQ.
+    # 2) Flat-book gate: never evaluate/submit a LONG while already long.
+    if signal == "LONG" and _should_ignore_long(portfolio, symbol):
+        return
+
+    # 3) Correlation filter: block BTC longs when already long SPY + QQQ.
     if symbol in RiskManager._BTC_SYMBOLS and signal == "LONG":
         if not risk_manager.correlation_filter(symbol, "long", open_positions):
             logger.warning(
@@ -568,15 +617,39 @@ def _execute_entry(
     open_positions: dict[str, dict[str, Any]],
 ) -> None:
     """Size and submit a market entry order, then log the fill intent."""
-    existing = _lookup_position(open_positions, symbol)
-    if existing is not None:
-        logger.info(
-            "%s %s skipped — position already open (qty=%s)",
-            symbol,
-            signal,
-            existing.get("qty"),
-        )
-        return
+    # Re-query Alpaca immediately before sizing so a still-active LONG
+    # cannot stack another lot on the next 60s loop.
+    live_qty = _held_qty(portfolio, symbol)
+    if signal == "LONG":
+        if live_qty != 0.0:
+            logger.info(
+                "Already holding position for %s, ignoring LONG signal.",
+                symbol,
+            )
+            return
+        if _has_open_buy_order(api, symbol):
+            logger.info(
+                "Open buy order already exists for %s, ignoring LONG signal.",
+                symbol,
+            )
+            return
+    else:
+        existing = _lookup_position(open_positions, symbol)
+        snapshot_qty = 0.0
+        if existing is not None:
+            try:
+                snapshot_qty = float(existing.get("qty") or 0.0)
+            except (TypeError, ValueError):
+                snapshot_qty = 0.0
+        held = live_qty if live_qty != 0.0 else snapshot_qty
+        if held != 0.0:
+            logger.info(
+                "%s %s skipped — position already open (qty=%s)",
+                symbol,
+                signal,
+                held,
+            )
+            return
 
     equity = portfolio.get_equity()
     atr = risk_manager.calculate_atr(df)
@@ -611,6 +684,17 @@ def _execute_entry(
     )
     # Crypto data uses BTC/USD; trading endpoints often accept BTCUSD.
     order_symbol = broker_symbol if crypto else symbol
+
+    # Final flat-book gate: a buy is legal only with exactly 0 shares.
+    if side == "buy":
+        live_qty = _held_qty(portfolio, symbol)
+        if live_qty != 0.0:
+            logger.info(
+                "Already holding position for %s, ignoring LONG signal.",
+                symbol,
+            )
+            return
+
     order = api.submit_order(
         symbol=order_symbol,
         qty=qty_payload,
